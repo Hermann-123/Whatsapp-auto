@@ -39,6 +39,7 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 CIBLES_DEFAULT = os.getenv("CIBLES_DEFAULT", "")
 HOTEL_DEFAULT = os.getenv("HOTEL_DEFAULT", "")
+CONTACTS_CONNUS_ENV = os.getenv("CONTACTS_CONNUS", "")
 DELAI_DEFAULT = int(os.getenv("DELAI_REPONSE", "25"))
 
 FICHIER_MEMOIRE = "bot_memory.json"
@@ -52,13 +53,24 @@ MOTS_IGNORES = {
     "appelle", "appel", "sois", "reste", "bref", "petit", "petite", "samuser"
 }
 
+MOTS_DECLENCHEURS_HOTEL = (
+    "hotel", "hôtel", "chambre", "prix", "tarif", "dormant", "passage",
+    "ventile", "ventilé", "climatise", "climatisé", "reserver", "réserver",
+    "reservation", "réservation", "situe", "situé", "situation", "localisation",
+    "adresse", "nuit", "disponible", "disponibilite", "disponibilité",
+    "beau sejour", "beau séjour", "hebergement", "hébergement", "coucher"
+)
+
 
 def normaliser_numero(num_brut: str) -> str:
     texte = num_brut.strip()
     if texte.endswith("@lid") or texte.endswith("@c.us"):
         return texte
+    a_indicatif = texte.startswith("+") or texte.startswith("00")
     chiffres = re.sub(r"\D", "", texte)
-    if len(chiffres) == 10 and chiffres.startswith("0"):
+    if chiffres.startswith("00"):
+        chiffres = chiffres[2:]
+    if not a_indicatif and len(chiffres) == 10 and chiffres.startswith("0"):
         chiffres = "225" + chiffres
     return f"{chiffres}@c.us"
 
@@ -68,10 +80,10 @@ def charger_memoire():
     lid_map = {}
     ignores = set()
     delai = DELAI_DEFAULT
-    hotel_actif = bool(HOTEL_DEFAULT.strip())
+    hotel_mode = "off"  # Toujours éteint au redémarrage pour éviter les surprises
     hotel_infos = HOTEL_DEFAULT.strip()
 
-    # 1. Charger les cibles permanentes définies dans Render
+    # 1. Cibles permanentes (Render)
     if CIBLES_DEFAULT.strip():
         for bloc in CIBLES_DEFAULT.split(";;"):
             bloc = bloc.strip()
@@ -83,7 +95,13 @@ def charger_memoire():
                 num_p, instr_p = bloc, "Cause en français ivoirien naturel."
             cibles[normaliser_numero(num_p)] = instr_p.strip()
 
-    # 2. Charger la mémoire locale si présente
+    # 2. Contacts connus à ignorer (Render)
+    if CONTACTS_CONNUS_ENV.strip():
+        for num in re.split(r"[,;\n]+", CONTACTS_CONNUS_ENV):
+            if num.strip():
+                ignores.add(normaliser_numero(num.strip()))
+
+    # 3. Mémoire locale si présente
     if os.path.exists(FICHIER_MEMOIRE):
         try:
             with open(FICHIER_MEMOIRE, "r", encoding="utf-8") as f:
@@ -92,14 +110,14 @@ def charger_memoire():
                 lid_map.update(data.get("lid_map", {}))
                 ignores.update(data.get("ignores", []))
                 delai = int(data.get("delai", delai))
-                if "hotel_actif" in data:
-                    hotel_actif = bool(data["hotel_actif"])
+                if data.get("hotel_mode") in ("off", "prudent", "tout"):
+                    hotel_mode = data["hotel_mode"]
                 if data.get("hotel_infos"):
                     hotel_infos = data["hotel_infos"]
         except Exception:
             pass
 
-    return cibles, lid_map, ignores, delai, hotel_actif, hotel_infos
+    return cibles, lid_map, ignores, delai, hotel_mode, hotel_infos
 
 
 def sauvegarder_memoire():
@@ -111,7 +129,7 @@ def sauvegarder_memoire():
                     "lid_map": LID_MAP,
                     "ignores": list(IGNORES),
                     "delai": DELAI_SECONDES,
-                    "hotel_actif": HOTEL_ACTIF,
+                    "hotel_mode": HOTEL_MODE,
                     "hotel_infos": HOTEL_INFOS,
                 },
                 f,
@@ -122,10 +140,11 @@ def sauvegarder_memoire():
         print(f"[Erreur sauvegarde]: {e}")
 
 
-CIBLES, LID_MAP, IGNORES, DELAI_SECONDES, HOTEL_ACTIF, HOTEL_INFOS = charger_memoire()
+CIBLES, LID_MAP, IGNORES, DELAI_SECONDES, HOTEL_MODE, HOTEL_INFOS = charger_memoire()
 HISTORIQUE = {}
 DERNIER_MSG = {}
 DERNIERS_CONTACTS = {}
+CLIENTS_HOTEL_ACTIFS = set()
 
 
 def extraire_nom_whatsapp(payload: dict) -> str:
@@ -156,9 +175,9 @@ def est_ignore(raw_from: str, payload: dict) -> bool:
     contenu_brut = json.dumps(payload, ensure_ascii=False)
     for ig in IGNORES:
         if ig.endswith("@c.us"):
-            num_13 = ig.replace("@c.us", "")
-            num_10 = num_13[3:] if (num_13.startswith("225") and len(num_13) == 13) else num_13
-            if num_13 in contenu_brut or num_10 in contenu_brut:
+            num_complet = ig.replace("@c.us", "")
+            num_local = num_complet[3:] if (num_complet.startswith("225") and len(num_complet) == 13) else num_complet
+            if num_complet in contenu_brut or (len(num_local) >= 8 and num_local in contenu_brut):
                 LID_MAP[raw_from] = ig
                 sauvegarder_memoire()
                 return True
@@ -168,19 +187,17 @@ def est_ignore(raw_from: str, payload: dict) -> bool:
 def trouver_cible(raw_from: str, payload: dict) -> str:
     if not raw_from:
         return ""
-
     if raw_from in CIBLES:
         return raw_from
-
     if raw_from in LID_MAP and LID_MAP[raw_from] in CIBLES:
         return LID_MAP[raw_from]
 
     contenu_brut = json.dumps(payload, ensure_ascii=False)
     for cid in CIBLES:
         if cid.endswith("@c.us"):
-            num_13 = cid.replace("@c.us", "")
-            num_10 = num_13[3:] if (num_13.startswith("225") and len(num_13) == 13) else num_13
-            if num_13 in contenu_brut or num_10 in contenu_brut:
+            num_complet = cid.replace("@c.us", "")
+            num_local = num_complet[3:] if (num_complet.startswith("225") and len(num_complet) == 13) else num_complet
+            if num_complet in contenu_brut or (len(num_local) >= 8 and num_local in contenu_brut):
                 LID_MAP[raw_from] = cid
                 sauvegarder_memoire()
                 return cid
@@ -198,6 +215,22 @@ def trouver_cible(raw_from: str, payload: dict) -> str:
     return ""
 
 
+def doit_repondre_hotel(chat_key: str, texte: str) -> bool:
+    if HOTEL_MODE == "off":
+        return False
+    if HOTEL_MODE == "tout":
+        CLIENTS_HOTEL_ACTIFS.add(chat_key)
+        return True
+    # Mode "prudent" : déjà en discussion hôtel OU message contenant un mot-clé hôtel
+    if chat_key in CLIENTS_HOTEL_ACTIFS:
+        return True
+    t_min = texte.lower()
+    if any(mot in t_min for mot in MOTS_DECLENCHEURS_HOTEL):
+        CLIENTS_HOTEL_ACTIFS.add(chat_key)
+        return True
+    return False
+
+
 async def waha_post(endpoint: str, payload: dict):
     headers = {"Content-Type": "application/json"}
     if WAHA_API_KEY:
@@ -213,7 +246,7 @@ async def waha_post(endpoint: str, payload: dict):
 
 async def generer_reponse_ia(chat_key: str, mode: str = "cible") -> str:
     if mode == "hotel":
-        infos = HOTEL_INFOS or "Hôtel Beau Séjour. Demande au client comment tu peux l'aider."
+        infos = HOTEL_INFOS or "Hôtel Beau Séjour. Renseigne poliment le client."
         system_msg = HOTEL_SYSTEM_PROMPT.format(infos_hotel=infos)
     else:
         consignes = CIBLES.get(chat_key, "Sois naturel, taquin et intéressé.")
@@ -247,7 +280,6 @@ async def generer_reponse_ia(chat_key: str, mode: str = "cible") -> str:
                 return ""
             parts = candidates[0].get("content", {}).get("parts", [])
             return "\n".join(p.get("text", "") for p in parts if "text" in p).strip()
-
         else:
             url = "https://api.groq.com/openai/v1/chat/completions"
             headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
@@ -304,10 +336,13 @@ async def repondre_comme_humain(chat_key: str, raw_chat_id: str, timestamp_coura
 
 
 async def gerer_commande(chat_id_admin: str, texte: str):
-    global DELAI_SECONDES, HOTEL_ACTIF, HOTEL_INFOS
+    global DELAI_SECONDES, HOTEL_MODE, HOTEL_INFOS
 
-    if texte.startswith("/cible "):
-        contenu = texte[7:].strip()
+    cmd = texte.strip()
+    cmd_min = cmd.lower()
+
+    if cmd_min.startswith("/cible "):
+        contenu = cmd[7:].strip()
         if "|" in contenu:
             num_part, instr_part = contenu.split("|", 1)
         else:
@@ -319,62 +354,69 @@ async def gerer_commande(chat_id_admin: str, texte: str):
         HISTORIQUE.setdefault(cible_id, [])
         reponse = f"✅ Cible activée : {cible_id}\n📝 Consignes : {CIBLES[cible_id]}"
 
-    elif texte.startswith("/stop "):
-        cible_id = normaliser_numero(texte[6:].strip())
-        IGNORES.add(cible_id)
-        if cible_id in CIBLES:
-            del CIBLES[cible_id]
+    elif cmd_min.startswith("/stop ") or cmd_min.startswith("/connu "):
+        brut = cmd.split(" ", 1)[1].strip()
+        ajoutes = []
+        for morceau in re.split(r"[,;\n]+", brut):
+            if morceau.strip():
+                cid = normaliser_numero(morceau.strip())
+                IGNORES.add(cid)
+                CIBLES.pop(cid, None)
+                CLIENTS_HOTEL_ACTIFS.discard(cid)
+                ajoutes.append(cid)
         sauvegarder_memoire()
-        reponse = f"🛑 Bot désactivé et bloqué pour {cible_id}. Tu as la main."
+        reponse = f"🛑 Contact(s) bloqué(s) pour le bot :\n" + "\n".join(f"• {a}" for a in ajoutes)
 
-    elif texte.startswith("/hotel"):
-        reste = texte[6:].strip()
-        if reste.lower().startswith("off"):
-            HOTEL_ACTIF = False
+    elif cmd_min.startswith("/hotel"):
+        reste = cmd[6:].strip()
+        reste_min = reste.lower()
+        if reste_min.startswith("off"):
+            HOTEL_MODE = "off"
             sauvegarder_memoire()
-            reponse = "🏨 Mode Hôtel (inconnus) : DÉSACTIVÉ."
-        elif reste.lower().startswith("on"):
-            HOTEL_ACTIF = True
+            reponse = "🏨 Mode Hôtel : DÉSACTIVÉ ❌"
+        elif reste_min.startswith("tout"):
+            HOTEL_MODE = "tout"
             if "|" in reste:
-                _, infos = reste.split("|", 1)
-                HOTEL_INFOS = infos.strip()
+                HOTEL_INFOS = reste.split("|", 1)[1].strip()
+            sauvegarder_memoire()
+            reponse = "🏨 Mode Hôtel : ACTIVÉ (accueil complet sur tous les inconnus) ✅"
+        elif reste_min.startswith("on") or "|" in reste:
+            HOTEL_MODE = "prudent"
+            if "|" in reste:
+                HOTEL_INFOS = reste.split("|", 1)[1].strip()
             sauvegarder_memoire()
             reponse = (
-                f"🏨 Mode Hôtel (inconnus) : ACTIVÉ\n"
-                f"📋 Infos enregistrées :\n{HOTEL_INFOS or '⚠️ Aucune info ! Envoie /hotel on | tes tarifs et infos'}"
+                "🏨 Mode Hôtel : ACTIVÉ (mode prudent : répond uniquement aux inconnus qui parlent d'hôtel/chambre/prix) ✅\n"
+                "💡 Tape /hotel tout si tu veux qu'il réponde aussi aux simples « Bonjour »."
             )
-        elif "|" in reste:
-            HOTEL_ACTIF = True
-            _, infos = reste.split("|", 1)
-            HOTEL_INFOS = infos.strip()
-            sauvegarder_memoire()
-            reponse = f"🏨 Mode Hôtel ACTIVÉ et mis à jour :\n{HOTEL_INFOS}"
         else:
-            etat = "ACTIVÉ ✅" if HOTEL_ACTIF else "DÉSACTIVÉ ❌"
             reponse = (
-                f"🏨 Mode Hôtel : {etat}\n"
-                f"📋 Infos actuelles :\n{HOTEL_INFOS or 'Aucune info enregistrée.'}\n\n"
-                f"Commandes :\n• /hotel on | Tes tarifs et infos\n• /hotel off"
+                f"🏨 Mode Hôtel actuel : {HOTEL_MODE.upper()}\n"
+                f"• /hotel on : répond aux inconnus qui parlent d'hôtel/chambre\n"
+                f"• /hotel tout : répond à tous les inconnus\n"
+                f"• /hotel off : coupe le mode hôtel"
             )
 
-    elif texte.startswith("/delai "):
-        chiffres = re.sub(r"\D", "", texte[7:])
+    elif cmd_min.startswith("/delai "):
+        chiffres = re.sub(r"\D", "", cmd[7:])
         if chiffres:
             DELAI_SECONDES = max(5, min(300, int(chiffres)))
             sauvegarder_memoire()
-            reponse = f"⏱️ Délai de réponse réglé sur ~{DELAI_SECONDES} secondes."
+            reponse = f"⏱️ Délai réglé sur ~{DELAI_SECONDES} secondes."
         else:
             reponse = "⚠️ Exemple : /delai 30"
 
-    elif texte.startswith("/liste"):
-        etat_hotel = "ACTIVÉ ✅" if HOTEL_ACTIF else "DÉSACTIVÉ ❌"
-        if not CIBLES:
-            reponse = f"📭 Aucune cible perso.\n🏨 Mode Hôtel : {etat_hotel}\n⏱️ Délai : ~{DELAI_SECONDES}s"
-        else:
-            lignes = [f"• {k} : {v}" for k, v in CIBLES.items()]
-            reponse = f"🎯 Cibles perso (délai ~{DELAI_SECONDES}s) :\n" + "\n".join(lignes) + f"\n\n🏨 Mode Hôtel : {etat_hotel}"
+    elif cmd_min.startswith("/liste"):
+        lignes = [f"• {k} : {v}" for k, v in CIBLES.items()]
+        bloc_cibles = "\n".join(lignes) if lignes else "Aucune"
+        reponse = (
+            f"🎯 Cibles perso :\n{bloc_cibles}\n\n"
+            f"🏨 Mode Hôtel : {HOTEL_MODE.upper()}\n"
+            f"🚫 Contacts connus ignorés : {len(IGNORES)}\n"
+            f"⏱️ Délai : ~{DELAI_SECONDES}s"
+        )
 
-    elif texte.startswith("/derniers"):
+    elif cmd_min.startswith("/derniers"):
         if not DERNIERS_CONTACTS:
             reponse = "📭 Aucun message reçu depuis le démarrage."
         else:
@@ -394,7 +436,8 @@ async def health_check():
     return {
         "status": "online",
         "cibles_actives": len(CIBLES),
-        "mode_hotel": HOTEL_ACTIF,
+        "hotel_mode": HOTEL_MODE,
+        "ignores": len(IGNORES),
         "delai": DELAI_SECONDES,
     }
 
@@ -414,12 +457,11 @@ async def waha_webhook(request: Request):
     if not body or "status@broadcast" in raw_from or raw_from.endswith("@g.us"):
         return {"ok": True}
 
-    # 1. Commandes envoyées dans "Vous"
-    if from_me and body.startswith(("/cible ", "/stop ", "/liste", "/derniers", "/delai ", "/hotel")):
+    cmd_min = body.lower()
+    if from_me and cmd_min.startswith(("/cible ", "/stop ", "/connu ", "/liste", "/derniers", "/delai ", "/hotel")):
         asyncio.create_task(gerer_commande(raw_from, body))
         return {"ok": True}
 
-    # 2. Messages manuels envoyés par toi (pour que le bot sache ce que tu as déjà dit)
     if from_me:
         dest = raw_to or raw_from
         chat_key = LID_MAP.get(dest, dest)
@@ -429,7 +471,7 @@ async def waha_webhook(request: Request):
     nom_wa = extraire_nom_whatsapp(payload)
     DERNIERS_CONTACTS[raw_from] = {"nom": nom_wa, "msg": body[:40]}
 
-    # 3. Vérifier si c'est une cible personnelle prioritaire (ex: Mocta)
+    # 1. Cible personnelle prioritaire
     cible_id = trouver_cible(raw_from, payload)
     if cible_id:
         print(f"📩 [CIBLE] Reçu de {raw_from} ({nom_wa}) -> {cible_id}")
@@ -439,15 +481,15 @@ async def waha_webhook(request: Request):
         asyncio.create_task(repondre_comme_humain(cible_id, raw_from, now, mode="cible"))
         return {"ok": True}
 
-    # 4. Vérifier si le contact est bloqué (/stop)
+    # 2. Contact connu / ignoré (/stop ou /connu)
     if est_ignore(raw_from, payload):
         print(f"🚫 Ignoré : {raw_from} ({nom_wa})")
         return {"ok": True}
 
-    # 5. Si Mode Hôtel actif -> répondre automatiquement aux inconnus
-    if HOTEL_ACTIF:
-        chat_key = LID_MAP.get(raw_from, raw_from)
-        print(f"🏨 [HOTEL] Client inconnu {raw_from} ({nom_wa})")
+    # 3. Mode Hôtel (prudent ou tout)
+    chat_key = LID_MAP.get(raw_from, raw_from)
+    if doit_repondre_hotel(chat_key, body):
+        print(f"🏨 [HOTEL] Client {raw_from} ({nom_wa})")
         HISTORIQUE.setdefault(chat_key, []).append({"role": "user", "content": body})
         now = time.time()
         DERNIER_MSG[chat_key] = now
