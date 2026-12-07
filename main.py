@@ -9,18 +9,19 @@ from prompts import SYSTEM_PROMPT
 
 app = FastAPI()
 
-# --- VARIABLES D'ENVIRONNEMENT (À mettre dans Render) ---
+# --- VARIABLES D'ENVIRONNEMENT (Render) ---
 WAHA_URL = os.getenv("WAHA_URL", "").rstrip("/")
 WAHA_API_KEY = os.getenv("WAHA_API_KEY", "")
 WAHA_SESSION = os.getenv("WAHA_SESSION", "default")
-AI_PROVIDER = os.getenv("AI_PROVIDER", "groq").lower()  # "groq" ou "gemini"
+AI_PROVIDER = os.getenv("AI_PROVIDER", "gemini").lower()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
-# Mémoire en RAM (cibles actives + historique des 20 derniers messages)
+# Mémoire en RAM
 CIBLES = {}        # { "22507...@c.us": "instructions..." }
 HISTORIQUE = {}    # { "22507...@c.us": [{"role": "user", "content": "..."}] }
-DERNIER_MSG = {}   # Anti-spam si elle envoie 3 messages d'un coup
+DERNIER_MSG = {}   # Anti-spam si la personne envoie plusieurs messages d'un coup
+LID_CACHE = {}     # Cache { "2463728...@lid": "22501...@c.us" }
 
 
 def normaliser_numero(num_brut: str) -> str:
@@ -31,24 +32,69 @@ def normaliser_numero(num_brut: str) -> str:
     return f"{chiffres}@c.us"
 
 
+async def resoudre_chat_id(raw_id: str, payload: dict) -> str:
+    """Traduit un identifiant masqué @lid ou @s.whatsapp.net en vrai numéro '225...@c.us'."""
+    if not raw_id:
+        return ""
+    if raw_id.endswith("@c.us"):
+        return raw_id
+    if raw_id.endswith("@s.whatsapp.net"):
+        return raw_id.replace("@s.whatsapp.net", "@c.us")
+    if raw_id in LID_CACHE:
+        return LID_CACHE[raw_id]
+
+    # 1. Vérifier si WhatsApp a déjà mis le vrai numéro dans _data.key
+    data_key = payload.get("_data", {}).get("key", {})
+    for champ in ("remoteJidAlt", "participantAlt", "senderPn"):
+        val = data_key.get(champ, "")
+        if val and ("@s.whatsapp.net" in val or "@c.us" in val):
+            pn = normaliser_numero(val.split("@")[0])
+            LID_CACHE[raw_id] = pn
+            return pn
+
+    # 2. Demander directement à WAHA le vrai numéro lié à ce @lid
+    if raw_id.endswith("@lid") and WAHA_URL:
+        headers = {"X-Api-Key": WAHA_API_KEY} if WAHA_API_KEY else {}
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            try:
+                res = await client.get(
+                    f"{WAHA_URL}/api/{WAHA_SESSION}/lids/{raw_id}",
+                    headers=headers,
+                )
+                if res.status_code == 200:
+                    info = res.json()
+                    pn_brut = info.get("pn") or info.get("phoneNumber") or ""
+                    if pn_brut:
+                        pn = normaliser_numero(pn_brut)
+                        LID_CACHE[raw_id] = pn
+                        return pn
+            except Exception as e:
+                print(f"[Erreur résolution LID {raw_id}]: {e}")
+
+    return raw_id
+
+
 async def waha_post(endpoint: str, payload: dict):
     headers = {"Content-Type": "application/json"}
     if WAHA_API_KEY:
         headers["X-Api-Key"] = WAHA_API_KEY
     async with httpx.AsyncClient(timeout=15.0) as client:
         try:
-            await client.post(f"{WAHA_URL}/api/{endpoint}", json=payload, headers=headers)
+            res = await client.post(f"{WAHA_URL}/api/{endpoint}", json=payload, headers=headers)
+            if res.status_code >= 400:
+                print(f"[Erreur WAHA {endpoint} {res.status_code}]: {res.text}")
         except Exception as e:
             print(f"[Erreur WAHA {endpoint}]: {e}")
 
 
-async def generer_reponse_ia(chat_id: str) -> str:
-    consignes = CIBLES.get(chat_id, "Sois naturel, taquin et intéressé.")
+async def generer_reponse_ia(cible_id: str) -> str:
+    consignes = CIBLES.get(cible_id, "Sois naturel, taquin et intéressé.")
     system_msg = SYSTEM_PROMPT.format(consignes=consignes)
-    messages = HISTORIQUE.get(chat_id, [])[-20:]
+    messages = HISTORIQUE.get(cible_id, [])[-20:]
 
     async with httpx.AsyncClient(timeout=25.0) as client:
-        if AI_PROVIDER == "gemini" and GEMINI_API_KEY:
+        # Utilise Gemini si choisi OU si Groq n'est pas configuré
+        if (AI_PROVIDER == "gemini" or not GROQ_API_KEY) and GEMINI_API_KEY:
             contents = [
                 {
                     "role": "model" if m["role"] == "assistant" else "user",
@@ -64,9 +110,12 @@ async def generer_reponse_ia(chat_id: str) -> str:
             }
             res = await client.post(url, json=body)
             data = res.json()
+            if "candidates" not in data:
+                print(f"[Erreur Gemini]: {data}")
+                return ""
             return data["candidates"][0]["content"]["parts"][0]["text"]
 
-        else:  # Groq par défaut (llama-3.3-70b-versatile = top pour le naturel)
+        else:
             url = "https://api.groq.com/openai/v1/chat/completions"
             headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
             body = {
@@ -77,22 +126,25 @@ async def generer_reponse_ia(chat_id: str) -> str:
             }
             res = await client.post(url, json=body, headers=headers)
             data = res.json()
+            if "choices" not in data:
+                print(f"[Erreur Groq]: {data}")
+                return ""
             return data["choices"][0]["message"]["content"]
 
 
-async def repondre_comme_humain(chat_id: str, timestamp_courant: float):
-    # 1. Attend 4 sec au cas où elle écrit plusieurs messages à la suite
+async def repondre_comme_humain(cible_id: str, raw_chat_id: str, timestamp_courant: float):
+    # 1. Attend 4 sec au cas où la personne envoie plusieurs messages à la suite
     await asyncio.sleep(4.0)
-    if DERNIER_MSG.get(chat_id) != timestamp_courant:
-        return  # Un message plus récent est arrivé, on laisse la dernière tâche répondre
+    if DERNIER_MSG.get(cible_id) != timestamp_courant:
+        return
 
-    # 2. Délai réaliste avant de "voir" le message (5 à 12 secondes)
-    await asyncio.sleep(random.uniform(5.0, 12.0))
-    await waha_post("sendSeen", {"session": WAHA_SESSION, "chatId": chat_id})
+    # 2. Délai réaliste avant de "voir" le message (4 à 8 secondes)
+    await asyncio.sleep(random.uniform(4.0, 8.0))
+    await waha_post("sendSeen", {"session": WAHA_SESSION, "chatId": raw_chat_id})
 
     # 3. Génération de la réponse IA
     try:
-        reponse_brute = await generer_reponse_ia(chat_id)
+        reponse_brute = await generer_reponse_ia(cible_id)
     except Exception as e:
         print(f"[Erreur IA]: {e}")
         return
@@ -101,17 +153,19 @@ async def repondre_comme_humain(chat_id: str, timestamp_courant: float):
     if not morceaux:
         return
 
-    # 4. Envoi en rafale avec simulation de frappe ("en train d'écrire...")
+    # 4. Envoi en rafale avec "en train d'écrire..."
     for msg in morceaux:
-        await waha_post("startTyping", {"session": WAHA_SESSION, "chatId": chat_id})
+        await waha_post("startTyping", {"session": WAHA_SESSION, "chatId": raw_chat_id})
         temps_frappe = min(max(len(msg) * 0.08, 1.5), 5.0)
         await asyncio.sleep(temps_frappe)
-        await waha_post("stopTyping", {"session": WAHA_SESSION, "chatId": chat_id})
-        await waha_post("sendText", {"session": WAHA_SESSION, "chatId": chat_id, "text": msg})
+        await waha_post("stopTyping", {"session": WAHA_SESSION, "chatId": raw_chat_id})
+        await waha_post("sendText", {"session": WAHA_SESSION, "chatId": raw_chat_id, "text": msg})
         await asyncio.sleep(random.uniform(0.8, 1.8))
 
+    print(f"🤖 Réponse envoyée à {cible_id} ({len(morceaux)} message(s))")
+
     # 5. Sauvegarde dans l'historique
-    HISTORIQUE.setdefault(chat_id, []).append({
+    HISTORIQUE.setdefault(cible_id, []).append({
         "role": "assistant",
         "content": " ".join(morceaux)
     })
@@ -162,29 +216,36 @@ async def waha_webhook(request: Request):
         return {"ok": True}
 
     payload = data.get("payload", {})
-    chat_id = payload.get("from", "")
+    raw_from = payload.get("from", "")
+    raw_to = payload.get("to", "")
     from_me = payload.get("fromMe", False)
     body = (payload.get("body") or "").strip()
 
-    # Ignorer les groupes et messages vides
-    if not body or chat_id.endswith("@g.us"):
+    # Ignorer les messages vides, les groupes et les statuts
+    if not body or "status@broadcast" in raw_from or raw_from.endswith("@g.us"):
         return {"ok": True}
 
     # Cas 1 : C'est toi qui envoies une commande (/cible, /stop, /liste)
     if from_me and body.startswith(("/cible ", "/stop ", "/liste")):
-        asyncio.create_task(gerer_commande(chat_id, body))
+        asyncio.create_task(gerer_commande(raw_from, body))
         return {"ok": True}
 
     # Cas 2 : Tu écris manuellement à une cible -> le bot mémorise ce que tu as dit
-    if from_me and chat_id in CIBLES:
-        HISTORIQUE.setdefault(chat_id, []).append({"role": "assistant", "content": body})
+    if from_me:
+        destinataire_raw = raw_to or raw_from
+        cible_id = await resoudre_chat_id(destinataire_raw, payload)
+        if cible_id in CIBLES:
+            HISTORIQUE.setdefault(cible_id, []).append({"role": "assistant", "content": body})
         return {"ok": True}
 
-    # Cas 3 : Message reçu d'une cible active -> le bot répond
-    if not from_me and chat_id in CIBLES:
-        HISTORIQUE.setdefault(chat_id, []).append({"role": "user", "content": body})
+    # Cas 3 : Message reçu d'un contact -> traduire @lid puis vérifier si c'est une cible
+    cible_id = await resoudre_chat_id(raw_from, payload)
+    print(f"📩 Message reçu de {raw_from} -> résolu en {cible_id} | Actif : {cible_id in CIBLES}")
+
+    if cible_id in CIBLES:
+        HISTORIQUE.setdefault(cible_id, []).append({"role": "user", "content": body})
         now = time.time()
-        DERNIER_MSG[chat_id] = now
-        asyncio.create_task(repondre_comme_humain(chat_id, now))
+        DERNIER_MSG[cible_id] = now
+        asyncio.create_task(repondre_comme_humain(cible_id, raw_from, now))
 
     return {"ok": True}
