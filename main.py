@@ -18,24 +18,49 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
 # Mémoire en RAM
-CIBLES = {}        # { "22507...@c.us": "instructions..." }
-HISTORIQUE = {}    # { "22507...@c.us": [{"role": "user", "content": "..."}] }
-DERNIER_MSG = {}   # Anti-spam si la personne envoie plusieurs messages d'un coup
-LID_CACHE = {}     # Cache { "2463728...@lid": "22501...@c.us" }
+CIBLES = {}        # { "22507...@c.us" ou "...@lid": "instructions..." }
+HISTORIQUE = {}    # { "id": [{"role": "user", "content": "..."}] }
+DERNIER_MSG = {}   # Anti-spam si plusieurs messages arrivent d'un coup
+LID_CACHE = {}     # Cache { "2463728...@lid": "22505...@c.us" }
 
 
 def normaliser_numero(num_brut: str) -> str:
-    """Convertit '+225 07 00 00 00 00' ou '0700000000' en '2250700000000@c.us'."""
-    chiffres = re.sub(r"\D", "", num_brut)
+    """Convertit un numéro en '22507...@c.us' ou garde '... @lid' tel quel."""
+    texte = num_brut.strip()
+    if texte.endswith("@lid") or texte.endswith("@c.us"):
+        return texte
+    chiffres = re.sub(r"\D", "", texte)
     if len(chiffres) == 10 and chiffres.startswith("0"):
         chiffres = "225" + chiffres
     return f"{chiffres}@c.us"
 
 
+async def lier_lid_depuis_numero(cible_id: str):
+    """Demande à WAHA si ce numéro possède un code secret @lid associé."""
+    if not cible_id.endswith("@c.us") or not WAHA_URL:
+        return
+    headers = {"X-Api-Key": WAHA_API_KEY} if WAHA_API_KEY else {}
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        try:
+            res = await client.get(
+                f"{WAHA_URL}/api/{WAHA_SESSION}/lids/pn/{cible_id}",
+                headers=headers,
+            )
+            if res.status_code == 200:
+                lid = res.json().get("lid", "")
+                if lid:
+                    LID_CACHE[lid] = cible_id
+                    print(f"🔗 LID associé automatiquement : {lid} -> {cible_id}")
+        except Exception as e:
+            print(f"[Info LID/PN]: {e}")
+
+
 async def resoudre_chat_id(raw_id: str, payload: dict) -> str:
-    """Traduit un identifiant masqué @lid ou @s.whatsapp.net en vrai numéro '225...@c.us'."""
+    """Traduit un identifiant masqué @lid en vrai numéro '225...@c.us'."""
     if not raw_id:
         return ""
+    if raw_id in CIBLES:
+        return raw_id
     if raw_id.endswith("@c.us"):
         return raw_id
     if raw_id.endswith("@s.whatsapp.net"):
@@ -43,33 +68,44 @@ async def resoudre_chat_id(raw_id: str, payload: dict) -> str:
     if raw_id in LID_CACHE:
         return LID_CACHE[raw_id]
 
-    # 1. Vérifier si WhatsApp a déjà mis le vrai numéro dans _data.key
-    data_key = payload.get("_data", {}).get("key", {})
-    for champ in ("remoteJidAlt", "participantAlt", "senderPn"):
-        val = data_key.get(champ, "")
+    # 1. Chercher dans les données brutes du message
+    data_obj = payload.get("_data", {})
+    data_key = data_obj.get("key", {})
+    for val in (
+        data_key.get("remoteJidAlt", ""),
+        data_key.get("participantAlt", ""),
+        data_key.get("senderPn", ""),
+        data_obj.get("senderPn", ""),
+    ):
         if val and ("@s.whatsapp.net" in val or "@c.us" in val):
             pn = normaliser_numero(val.split("@")[0])
             LID_CACHE[raw_id] = pn
             return pn
 
-    # 2. Demander directement à WAHA le vrai numéro lié à ce @lid
+    # 2. Demander à WAHA via /lids et /contacts
     if raw_id.endswith("@lid") and WAHA_URL:
         headers = {"X-Api-Key": WAHA_API_KEY} if WAHA_API_KEY else {}
         async with httpx.AsyncClient(timeout=10.0) as client:
-            try:
-                res = await client.get(
-                    f"{WAHA_URL}/api/{WAHA_SESSION}/lids/{raw_id}",
-                    headers=headers,
-                )
-                if res.status_code == 200:
-                    info = res.json()
-                    pn_brut = info.get("pn") or info.get("phoneNumber") or ""
-                    if pn_brut:
-                        pn = normaliser_numero(pn_brut)
-                        LID_CACHE[raw_id] = pn
-                        return pn
-            except Exception as e:
-                print(f"[Erreur résolution LID {raw_id}]: {e}")
+            for url in (
+                f"{WAHA_URL}/api/{WAHA_SESSION}/lids/{raw_id}",
+                f"{WAHA_URL}/api/contacts?contactId={raw_id}&session={WAHA_SESSION}",
+            ):
+                try:
+                    res = await client.get(url, headers=headers)
+                    if res.status_code == 200:
+                        info = res.json()
+                        pn_brut = (
+                            info.get("pn")
+                            or info.get("phoneNumber")
+                            or info.get("number")
+                            or ""
+                        )
+                        if pn_brut:
+                            pn = normaliser_numero(pn_brut)
+                            LID_CACHE[raw_id] = pn
+                            return pn
+                except Exception as e:
+                    print(f"[Erreur résolution LID {raw_id}]: {e}")
 
     return raw_id
 
@@ -93,7 +129,6 @@ async def generer_reponse_ia(cible_id: str) -> str:
     messages = HISTORIQUE.get(cible_id, [])[-20:]
 
     async with httpx.AsyncClient(timeout=25.0) as client:
-        # Utilise Gemini si choisi OU si Groq n'est pas configuré
         if (AI_PROVIDER == "gemini" or not GROQ_API_KEY) and GEMINI_API_KEY:
             contents = [
                 {
@@ -133,16 +168,13 @@ async def generer_reponse_ia(cible_id: str) -> str:
 
 
 async def repondre_comme_humain(cible_id: str, raw_chat_id: str, timestamp_courant: float):
-    # 1. Attend 4 sec au cas où la personne envoie plusieurs messages à la suite
     await asyncio.sleep(4.0)
     if DERNIER_MSG.get(cible_id) != timestamp_courant:
         return
 
-    # 2. Délai réaliste avant de "voir" le message (4 à 8 secondes)
     await asyncio.sleep(random.uniform(4.0, 8.0))
     await waha_post("sendSeen", {"session": WAHA_SESSION, "chatId": raw_chat_id})
 
-    # 3. Génération de la réponse IA
     try:
         reponse_brute = await generer_reponse_ia(cible_id)
     except Exception as e:
@@ -153,7 +185,6 @@ async def repondre_comme_humain(cible_id: str, raw_chat_id: str, timestamp_coura
     if not morceaux:
         return
 
-    # 4. Envoi en rafale avec "en train d'écrire..."
     for msg in morceaux:
         await waha_post("startTyping", {"session": WAHA_SESSION, "chatId": raw_chat_id})
         temps_frappe = min(max(len(msg) * 0.08, 1.5), 5.0)
@@ -164,7 +195,6 @@ async def repondre_comme_humain(cible_id: str, raw_chat_id: str, timestamp_coura
 
     print(f"🤖 Réponse envoyée à {cible_id} ({len(morceaux)} message(s))")
 
-    # 5. Sauvegarde dans l'historique
     HISTORIQUE.setdefault(cible_id, []).append({
         "role": "assistant",
         "content": " ".join(morceaux)
@@ -182,6 +212,7 @@ async def gerer_commande(chat_id_admin: str, texte: str):
         cible_id = normaliser_numero(num_part)
         CIBLES[cible_id] = instr_part.strip()
         HISTORIQUE.setdefault(cible_id, [])
+        await lier_lid_depuis_numero(cible_id)
         reponse = f"✅ Cible activée : {cible_id}\n📝 Consignes : {CIBLES[cible_id]}"
 
     elif texte.startswith("/stop "):
@@ -221,16 +252,13 @@ async def waha_webhook(request: Request):
     from_me = payload.get("fromMe", False)
     body = (payload.get("body") or "").strip()
 
-    # Ignorer les messages vides, les groupes et les statuts
     if not body or "status@broadcast" in raw_from or raw_from.endswith("@g.us"):
         return {"ok": True}
 
-    # Cas 1 : C'est toi qui envoies une commande (/cible, /stop, /liste)
     if from_me and body.startswith(("/cible ", "/stop ", "/liste")):
         asyncio.create_task(gerer_commande(raw_from, body))
         return {"ok": True}
 
-    # Cas 2 : Tu écris manuellement à une cible -> le bot mémorise ce que tu as dit
     if from_me:
         destinataire_raw = raw_to or raw_from
         cible_id = await resoudre_chat_id(destinataire_raw, payload)
@@ -238,14 +266,15 @@ async def waha_webhook(request: Request):
             HISTORIQUE.setdefault(cible_id, []).append({"role": "assistant", "content": body})
         return {"ok": True}
 
-    # Cas 3 : Message reçu d'un contact -> traduire @lid puis vérifier si c'est une cible
     cible_id = await resoudre_chat_id(raw_from, payload)
-    print(f"📩 Message reçu de {raw_from} -> résolu en {cible_id} | Actif : {cible_id in CIBLES}")
+    actif = (cible_id in CIBLES) or (raw_from in CIBLES)
+    cible_finale = cible_id if cible_id in CIBLES else raw_from
+    print(f"📩 Message reçu de {raw_from} -> résolu en {cible_id} | Actif : {actif}")
 
-    if cible_id in CIBLES:
-        HISTORIQUE.setdefault(cible_id, []).append({"role": "user", "content": body})
+    if actif:
+        HISTORIQUE.setdefault(cible_finale, []).append({"role": "user", "content": body})
         now = time.time()
-        DERNIER_MSG[cible_id] = now
-        asyncio.create_task(repondre_comme_humain(cible_id, raw_from, now))
+        DERNIER_MSG[cible_finale] = now
+        asyncio.create_task(repondre_comme_humain(cible_finale, raw_from, now))
 
     return {"ok": True}
